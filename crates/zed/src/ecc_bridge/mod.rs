@@ -1,8 +1,8 @@
 //! ECC native prompt qualification; single disposable turn with observable completion.
 use serde_json::{Value, json};
 use futures::{StreamExt, channel::mpsc};
-use gpui::{App, Entity};
-use acp_thread::{AcpThread, AgentConnection, AuthorizationKind, SelectedPermissionOutcome, ToolCallStatus};
+use gpui::{App, Entity, Subscription};
+use acp_thread::{AcpThread, AcpThreadEvent, AgentConnection, AuthorizationKind, SelectedPermissionOutcome, ToolCallStatus};
 use agent_client_protocol::v2::schema as acp;
 use agent::{NativeAgent, NativeAgentConnection, ThreadStore, Templates};
 use std::{rc::Rc, cell::RefCell};
@@ -17,8 +17,8 @@ use std::{
     sync::mpsc as sync_mpsc,
 };
 
-const PROTOCOL: &str = "0.4.3";
-const METHODS: &[&str] = &["bridge.health", "bridge.version", "capabilities.list", "workspace.inspect", "session.create", "session.inspect", "model.list", "model.select", "model.current", "session.prompt", "session.status", "session.cancel", "permission.respond"];
+const PROTOCOL: &str = "0.5.0";
+const METHODS: &[&str] = &["bridge.health", "bridge.version", "capabilities.list", "workspace.inspect", "session.create", "session.inspect", "model.list", "model.select", "model.current", "session.prompt", "session.status", "session.cancel", "permission.respond", "events.read"];
 // Until general authorization and sandboxing are qualified, accept only this exact prompt.
 const SMOKE_PROMPT: &str = "Use the native list_directory and write_file tools to create exactly ecc-runtime-smoke/application/hello.txt containing Created by the native Zed agent. followed by a newline. Do not modify any other file or use a terminal. When finished, report completion.";
 const MAX_REQUEST: u64 = 16 * 1024;
@@ -35,12 +35,56 @@ enum NativeRequest {
     Status(String, Reply),
     Cancel(String, Reply),
     Respond(String, String, String, String, String, Reply),
+    Events(String, u64, Reply),
 }
 
 struct ManagedSession {
     connection: Rc<NativeAgentConnection>,
     thread: Entity<AcpThread>,
     root: String,
+    events: Rc<RefCell<EventJournal>>,
+    _event_subscription: Subscription,
+}
+
+// Bounded, in-process event journal. No raw messages, tool arguments or secrets.
+#[derive(Default)]
+struct EventJournal {
+    request_id: Option<String>,
+    events: Vec<Value>,
+    overflow: bool,
+}
+impl EventJournal {
+    fn record(&mut self, session_id: &str, kind: &str, payload: Value) {
+        if self.events.len() >= 4096 { self.overflow = true; return; }
+        let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_millis() as u64;
+        self.events.push(json!({"sequence":self.events.len()+1,"timestampMs":millis,
+            "source":"zed.acp_thread_event","sessionId":session_id,
+            "requestId":self.request_id,"type":kind,"payload":payload}));
+    }
+}
+fn subscribe_events(thread: &Entity<AcpThread>, events: Rc<RefCell<EventJournal>>, cx: &mut App) -> Subscription {
+    cx.subscribe(thread, move |entity, event: &AcpThreadEvent, cx| {
+        let thread = entity.read(cx);
+        let (kind, payload) = match event {
+            AcpThreadEvent::StatusChanged => ("status.changed", json!({"observedStatus":format!("{:?}",thread.status())})),
+            AcpThreadEvent::NewEntry => ("entry.added", json!({"observedEntryCount":thread.entries().len()})),
+            AcpThreadEvent::EntryUpdated(index) => {
+                let tool = match thread.entries().get(*index) {
+                    Some(acp_thread::AgentThreadEntry::ToolCall(call)) => json!({"toolCallId":call.id.to_string(),"toolName":call.tool_name.as_ref().map(|name|name.to_string()),"observedToolStatus":format!("{:?}",call.status())}),
+                    _ => Value::Null,
+                };
+                ("entry.updated",json!({"index":index,"observedTool":tool}))
+            }
+            AcpThreadEvent::ToolAuthorizationRequested(id) => ("permission.requested",json!({"permissionRequestId":id})),
+            AcpThreadEvent::ToolAuthorizationReceived(id) => ("permission.received",json!({"permissionRequestId":id})),
+            AcpThreadEvent::Stopped { activity_generation, stop_reason, .. } => ("activity.stopped",json!({"activityGeneration":activity_generation,"stopReason":stop_reason.as_ref().map(|reason|format!("{reason:?}"))})),
+            AcpThreadEvent::Error => ("activity.error",json!({})),
+            AcpThreadEvent::ConnectionLost => ("connection.lost",json!({})),
+            _ => return,
+        };
+        events.borrow_mut().record(&thread.session_id().to_string(),kind,payload);
+    })
 }
 
 fn matching_projects(store: &Entity<WorkspaceStore>, root: &str, cx: &App) -> Vec<Entity<project::Project>> {
@@ -185,7 +229,9 @@ pub(crate) fn start(data_dir: &Path, workspace_store: Entity<WorkspaceStore>, cx
                 };
                 match task.await {
                     Ok(thread) => {
-                        let created = ManagedSession { connection, thread, root };
+                        let events = Rc::new(RefCell::new(EventJournal::default()));
+                        let subscription = cx.update(|cx| subscribe_events(&thread, events.clone(), cx));
+                        let created = ManagedSession { connection, thread, root, events, _event_subscription: subscription };
                         let result = cx.update(|cx| session_snapshot(&created, cx));
                         session = Some(created);
                         let _ = reply.send(result);
@@ -242,6 +288,7 @@ pub(crate) fn start(data_dir: &Path, workspace_store: Entity<WorkspaceStore>, cx
                         || !app.is_dir() || fs::symlink_metadata(app.join("hello.txt")).is_ok() {
                         return json!({"failure":"Expected real application directory and absent hello.txt"});
                     }
+                    existing.events.borrow_mut().request_id = Some(request_id.clone());
                     let task = existing.connection.send_and_wait_for_completion(existing.thread.clone(), vec![prompt.into()], cx);
                     let outcome = outcome.clone();
                     cx.spawn(async move |_cx| {
@@ -264,6 +311,17 @@ pub(crate) fn start(data_dir: &Path, workspace_store: Entity<WorkspaceStore>, cx
                 if result.get("accepted").and_then(Value::as_bool) == Some(true) {
                     turn = Some((request_id, outcome));
                 }
+                let _ = reply.send(result);
+            }
+            NativeRequest::Events(id, after, reply) => {
+                let result = cx.update(|cx| {
+                    let Some(existing) = authorized_session(&session, &workspace_store, &id, cx) else { return json!({"failure":"Managed session or workspace unavailable"}); };
+                    let journal = existing.events.borrow();
+                    if after > journal.events.len() as u64 { return json!({"failure":"Event cursor is ahead of journal"}); }
+                    let from = after as usize;
+                    let to = (from+128).min(journal.events.len());
+                    json!({"source":"zed.acp_thread_event","sessionId":id,"events":&journal.events[from..to],"nextCursor":to,"hasMore":to<journal.events.len(),"overflow":journal.overflow,"durable":false})
+                });
                 let _ = reply.send(result);
             }
             NativeRequest::Status(id, reply) => {
@@ -442,7 +500,7 @@ fn dispatch(line: &str, requests: &mut mpsc::Sender<NativeRequest>, token: &str)
         "bridge.health" => json!({"status":"ok", "pid":std::process::id(),
             "runtime":"zed", "scope":"native_prompt_smoke_only", "native_session_control":true, "promptEnabled":true}),
         "bridge.version" => json!({"protocolVersion":PROTOCOL,"zedVersion":env!("CARGO_PKG_VERSION")}),
-        "capabilities.list" => json!({"methods":METHODS,"nativeSessionControl":true,"workspaceControl":false,"workspaceInspection":true,"modelSelection":true,"promptEnabled":true,"promptScope":"fixed_smoke_task", "permissionResponse":"allow_once_smoke_paths_only"}),
+        "capabilities.list" => json!({"methods":METHODS,"nativeSessionControl":true,"workspaceControl":false,"workspaceInspection":true,"modelSelection":true,"promptEnabled":true,"promptScope":"fixed_smoke_task", "permissionResponse":"allow_once_smoke_paths_only","eventCapture":"native_subscription_cursor_read","eventDurable":false}),
         "workspace.inspect" => {
             let expected = match request.get("params").and_then(|p| p.get("expectedRoot")) {
                 None => None,
@@ -469,7 +527,7 @@ fn dispatch(line: &str, requests: &mut mpsc::Sender<NativeRequest>, token: &str)
             }
             snapshot
         }
-        "session.create" | "session.inspect" | "model.list" | "model.select" | "model.current" | "session.prompt" | "session.status" | "session.cancel" | "permission.respond" => {
+        "session.create" | "session.inspect" | "model.list" | "model.select" | "model.current" | "session.prompt" | "session.status" | "session.cancel" | "permission.respond" | "events.read" => {
             if request.get("params").and_then(|p| p.get("token")).and_then(Value::as_str) != Some(token) {
                 return error(id, -32003, "Session authorization required");
             }
@@ -494,6 +552,10 @@ fn dispatch(line: &str, requests: &mut mpsc::Sender<NativeRequest>, token: &str)
                                 _ => return error(id, -32602, "requestId, permissionRequestId, toolCallId and optionId required"),
                             }
                         }
+                        "events.read" => match request["params"]["after"].as_u64() {
+                            Some(after) => NativeRequest::Events(value.to_owned(), after, reply),
+                            None => return error(id, -32602, "Nonnegative integer event cursor required"),
+                        },
                         "session.status" => NativeRequest::Status(value.to_owned(), reply),
                         "session.cancel" => NativeRequest::Cancel(value.to_owned(), reply),
                         "model.list" => NativeRequest::Models(value.to_owned(), reply),
