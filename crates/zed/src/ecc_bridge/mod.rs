@@ -17,7 +17,7 @@ use std::{
     sync::mpsc as sync_mpsc,
 };
 
-const PROTOCOL: &str = "0.5.1";
+const PROTOCOL: &str = "0.6.0";
 const METHODS: &[&str] = &["bridge.health", "bridge.version", "capabilities.list", "workspace.inspect", "session.create", "session.inspect", "model.list", "model.select", "model.current", "session.prompt", "session.status", "session.cancel", "permission.respond", "events.read", "events.subscribe"];
 // Until general authorization and sandboxing are qualified, accept only this exact prompt.
 const SMOKE_PROMPT: &str = "Use the native list_directory and write_file tools to create exactly ecc-runtime-smoke/application/hello.txt containing Created by the native Zed agent. followed by a newline. Do not modify any other file or use a terminal. When finished, report completion.";
@@ -26,6 +26,7 @@ const MAX_REQUEST: u64 = 16 * 1024;
 type Reply = sync_mpsc::SyncSender<Value>;
 enum NativeRequest {
     Workspace(Reply),
+    Archive(String, Reply),
     Create(String, Reply),
     Inspect(String, Reply),
     Models(String, Reply),
@@ -180,6 +181,7 @@ pub(crate) fn start(data_dir: &Path, workspace_store: Entity<WorkspaceStore>, cx
     if token.len() < 32 || !Path::new(&allowed_root).is_absolute() || fs::canonicalize(&allowed_root)? != Path::new(&allowed_root) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid ECC qualification root or token"));
     }
+    let archive_id = std::env::var("ECC_BRIDGE_ARCHIVE_SESSION").ok();
     let (mut requests, mut receiver) = mpsc::channel::<NativeRequest>(4);
     cx.spawn(async move |cx| {
         let mut session: Option<ManagedSession> = None;
@@ -187,6 +189,35 @@ pub(crate) fn start(data_dir: &Path, workspace_store: Entity<WorkspaceStore>, cx
         let mut turn: Option<(String, Rc<RefCell<Value>>)> = None;
         while let Some(request) = receiver.next().await {
             match request {
+            NativeRequest::Archive(id, reply) => {
+                if archive_id.as_deref() != Some(id.as_str()) {
+                    let _ = reply.send(json!({"failure":"Archive session is not authorized"}));
+                    continue;
+                }
+                let sid = acp::SessionId::new(std::sync::Arc::<str>::from(id.as_str()));
+                let (store, reload) = cx.update(|cx| {
+                    let store = ThreadStore::global(cx);
+                    store.update(cx, |store, cx| store.reload(cx));
+                    let reload = store.read(cx).reload_task();
+                    (store, reload)
+                });
+                reload.await;
+                let task = cx.update(|cx| {
+                    if matching_projects(&workspace_store, &allowed_root, cx).len() != 1 { return None; }
+                    let meta = store.read(cx).thread_from_session_id(&sid)?;
+                    if meta.parent_session_id.is_some() || meta.folder_paths != PathList::new(&[Path::new(&allowed_root)]) { return None; }
+                    Some(store.update(cx, |store, cx| store.load_thread(sid.clone(), cx)))
+                });
+                let Some(task) = task else {
+                    let _ = reply.send(json!({"failure":"Persisted native thread or workspace not found"}));
+                    continue;
+                };
+                let result = match task.await {
+                    Ok(Some(saved)) => archive_snapshot(&id, &allowed_root, saved),
+                    _ => json!({"failure":"Native thread content could not be loaded"}),
+                };
+                let _ = reply.send(result);
+            }
             NativeRequest::Workspace(reply) => {
             let _ = cx.update(|cx| {
                 let mut workspaces = Vec::new();
@@ -503,6 +534,31 @@ pub(crate) fn start(data_dir: &Path, workspace_store: Entity<WorkspaceStore>, cx
     Ok(())
 }
 
+// Return only user-facing text and tool identities/results from the saved native messages.
+// Provider reasoning, signatures, attachments and debug payloads are intentionally omitted.
+fn archive_snapshot(id: &str, root: &str, saved: agent::DbThread) -> Value {
+    let Ok(messages) = serde_json::to_value(&saved.messages) else { return json!({"failure":"Native message serialization failed"}); };
+    let Some(messages) = messages.as_array() else { return json!({"failure":"Unexpected native message shape"}); };
+    let mut entries = Vec::new();
+    for message in messages {
+        if let Some(user) = message.get("User") {
+            let text: Vec<&str> = user["content"].as_array().into_iter().flatten().filter_map(|item| item["Text"].as_str()).collect();
+            entries.push(json!({"role":"user","text":text}));
+        } else if let Some(agent) = message.get("Agent") {
+            let content: Vec<Value> = agent["content"].as_array().into_iter().flatten().filter_map(|item| {
+                if let Some(text) = item["Text"].as_str() { Some(json!({"type":"text","text":text})) }
+                else { item.get("ToolUse").map(|tool| json!({"type":"tool","id":tool["id"],"name":tool["name"]})) }
+            }).collect();
+            let results: Vec<Value> = agent["tool_results"].as_object().into_iter().flat_map(|map| map.iter()).map(|(id, result)| {
+                json!({"id":id,"name":result["tool_name"],"isError":result["is_error"]})
+            }).collect();
+            entries.push(json!({"role":"assistant","content":content,"toolResults":results}));
+        } else { entries.push(json!({"role":"other","omitted":true})); }
+    }
+    let result = json!({"source":"zed.thread_store","sessionId":id,"workspaceRoot":root,"messageCount":messages.len(),"entries":entries,"readOnly":true});
+    if result.to_string().len() > 512*1024 { json!({"failure":"Archive response exceeds qualification size limit"}) } else { result }
+}
+
 fn error(id: Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc":"2.0", "id":id, "error":{"code":code,"message":message}})
 }
@@ -518,7 +574,25 @@ fn dispatch(line: &str, requests: &mut mpsc::Sender<NativeRequest>, token: &str)
         || !request.get("method").is_some_and(Value::is_string) {
         return error(Value::Null, -32600, "Expected a JSON-RPC request with an id");
     }
+    let archive_mode = std::env::var_os("ECC_BRIDGE_ARCHIVE_SESSION").is_some();
+    if archive_mode && !matches!(request["method"].as_str().unwrap_or_default(), "bridge.health" | "bridge.version" | "capabilities.list" | "workspace.inspect" | "thread.archive") {
+        return error(id, -32002, "Read-only archive runtime");
+    }
     let result = match request["method"].as_str().unwrap_or_default() {
+        "thread.archive" => {
+            if request["params"]["token"].as_str() != Some(token) { return error(id,-32003,"Session authorization required"); }
+            if !archive_mode { return error(id,-32002,"Archive mode is not enabled"); }
+            let Some(sid) = request["params"]["sessionId"].as_str() else { return error(id,-32602,"sessionId required"); };
+            let (reply, receive) = sync_mpsc::sync_channel(1);
+            if requests.try_send(NativeRequest::Archive(sid.to_owned(), reply)).is_err() { return error(id,-32001,"Native application unavailable or busy"); }
+            match receive.recv_timeout(Duration::from_secs(15)) {
+                Ok(result) if result.get("failure").is_some() => return error(id,-32002,result["failure"].as_str().unwrap_or("Archive rejected")),
+                Ok(result) => result,
+                Err(_) => return error(id,-32001,"Native archive request timed out"),
+            }
+        }
+        "bridge.health" if archive_mode => json!({"status":"ok","pid":std::process::id(),"runtime":"zed","scope":"read_only_archive","native_session_control":false,"promptEnabled":false}),
+        "capabilities.list" if archive_mode => json!({"methods":["bridge.health","bridge.version","capabilities.list","workspace.inspect","thread.archive"],"nativeSessionControl":false,"promptEnabled":false,"archiveRead":true}),
         "bridge.health" => json!({"status":"ok", "pid":std::process::id(),
             "runtime":"zed", "scope":"native_prompt_smoke_only", "native_session_control":true, "promptEnabled":true}),
         "bridge.version" => json!({"protocolVersion":PROTOCOL,"zedVersion":env!("CARGO_PKG_VERSION")}),
@@ -611,6 +685,7 @@ impl Drop for StreamGuard {
 fn subscribe_socket(stream: &mut UnixStream, request: &Value, requests: &mut mpsc::Sender<NativeRequest>, token: &str, active: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> io::Result<()> {
     use std::sync::atomic::Ordering;
     let id = request.get("id").cloned().unwrap_or(Value::Null);
+    if std::env::var_os("ECC_BRIDGE_ARCHIVE_SESSION").is_some() { return writeln!(stream,"{}",error(id,-32002,"Read-only archive runtime")); }
     if request["jsonrpc"] != "2.0" || !(id.is_number() || id.is_string()) {
         return writeln!(stream,"{}",error(Value::Null,-32600,"Expected a JSON-RPC request with an id"));
     }
