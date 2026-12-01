@@ -1,6 +1,8 @@
 // Disable command line from opening on release mode
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(target_os = "linux")]
+mod ecc_bridge;
 mod reliability;
 mod watcher_debug;
 mod zed;
@@ -886,6 +888,14 @@ fn main() {
         }
 
         initialize_workspace(app_state.clone(), cx);
+        #[cfg(target_os = "linux")]
+        if args.ecc_bridge {
+            if let Err(error) = ecc_bridge::start(paths::data_dir(), app_state.workspace_store.clone(), cx) {
+                log::error!("ECC bridge failed to start: {error}");
+                eprintln!("ECC bridge failed to start: {error}");
+                std::process::exit(1);
+            }
+        }
 
         cx.activate(true);
 
@@ -2186,6 +2196,10 @@ struct Args {
     /// On Windows, the default is `%LOCALAPPDATA%\Zed`.
     #[arg(long, value_name = "DIR", verbatim_doc_comment)]
     user_data_dir: Option<String>,
+    /// Enable the local ECC control transport for this isolated instance.
+    #[cfg(target_os = "linux")]
+    #[arg(long, requires = "user_data_dir")]
+    ecc_bridge: bool,
 
     /// The username and WSL distribution to use when opening paths. If not specified,
     /// Zed will attempt to open the paths directly.
