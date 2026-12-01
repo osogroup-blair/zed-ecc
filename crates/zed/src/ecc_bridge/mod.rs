@@ -17,8 +17,8 @@ use std::{
     sync::mpsc as sync_mpsc,
 };
 
-const PROTOCOL: &str = "0.5.0";
-const METHODS: &[&str] = &["bridge.health", "bridge.version", "capabilities.list", "workspace.inspect", "session.create", "session.inspect", "model.list", "model.select", "model.current", "session.prompt", "session.status", "session.cancel", "permission.respond", "events.read"];
+const PROTOCOL: &str = "0.5.1";
+const METHODS: &[&str] = &["bridge.health", "bridge.version", "capabilities.list", "workspace.inspect", "session.create", "session.inspect", "model.list", "model.select", "model.current", "session.prompt", "session.status", "session.cancel", "permission.respond", "events.read", "events.subscribe"];
 // Until general authorization and sandboxing are qualified, accept only this exact prompt.
 const SMOKE_PROMPT: &str = "Use the native list_directory and write_file tools to create exactly ecc-runtime-smoke/application/hello.txt containing Created by the native Zed agent. followed by a newline. Do not modify any other file or use a terminal. When finished, report completion.";
 const MAX_REQUEST: u64 = 16 * 1024;
@@ -36,6 +36,7 @@ enum NativeRequest {
     Cancel(String, Reply),
     Respond(String, String, String, String, String, Reply),
     Events(String, u64, Reply),
+    Subscribe(String, u64, sync_mpsc::SyncSender<Value>, Reply),
 }
 
 struct ManagedSession {
@@ -52,15 +53,21 @@ struct EventJournal {
     request_id: Option<String>,
     events: Vec<Value>,
     overflow: bool,
+    subscriber: Option<sync_mpsc::SyncSender<Value>>,
 }
 impl EventJournal {
     fn record(&mut self, session_id: &str, kind: &str, payload: Value) {
-        if self.events.len() >= 4096 { self.overflow = true; return; }
+        if self.events.len() >= 4096 { self.overflow = true; self.subscriber = None; return; }
         let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default().as_millis() as u64;
-        self.events.push(json!({"sequence":self.events.len()+1,"timestampMs":millis,
+        let event = json!({"sequence":self.events.len()+1,"timestampMs":millis,
             "source":"zed.acp_thread_event","sessionId":session_id,
-            "requestId":self.request_id,"type":kind,"payload":payload}));
+            "requestId":self.request_id,"type":kind,"payload":payload});
+        self.events.push(event.clone());
+        // Never block GPUI on a slow subscriber. Disconnect; cursor replay is authoritative.
+        if self.subscriber.as_ref().is_some_and(|tx| tx.try_send(event).is_err()) {
+            self.subscriber = None;
+        }
     }
 }
 fn subscribe_events(thread: &Entity<AcpThread>, events: Rc<RefCell<EventJournal>>, cx: &mut App) -> Subscription {
@@ -313,6 +320,20 @@ pub(crate) fn start(data_dir: &Path, workspace_store: Entity<WorkspaceStore>, cx
                 }
                 let _ = reply.send(result);
             }
+            NativeRequest::Subscribe(id, after, sender, reply) => {
+                let result = cx.update(|cx| {
+                    let Some(existing) = authorized_session(&session, &workspace_store, &id, cx) else { return json!({"failure":"Managed session or workspace unavailable"}); };
+                    let mut journal = existing.events.borrow_mut();
+                    if journal.overflow || after > journal.events.len() as u64 { return json!({"failure":"Event cursor invalid or journal overflowed"}); }
+                    // Replay and live registration are atomic on the GPUI foreground task.
+                    for event in &journal.events[after as usize..] {
+                        if sender.try_send(event.clone()).is_err() { return json!({"failure":"Subscription queue unavailable"}); }
+                    }
+                    journal.subscriber = Some(sender);
+                    json!({"source":"zed.acp_thread_event","sessionId":id,"after":after,"subscribed":true,"durable":false})
+                });
+                let _ = reply.send(result);
+            }
             NativeRequest::Events(id, after, reply) => {
                 let result = cx.update(|cx| {
                     let Some(existing) = authorized_session(&session, &workspace_store, &id, cx) else { return json!({"failure":"Managed session or workspace unavailable"}); };
@@ -467,9 +488,10 @@ pub(crate) fn start(data_dir: &Path, workspace_store: Entity<WorkspaceStore>, cx
         }
     }).detach();
     std::thread::Builder::new().name("ecc-bridge".into()).spawn(move || {
+        let stream_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         for connection in listener.incoming() {
             match connection {
-                Ok(mut stream) => { let _ = serve(&mut stream, &mut requests, &token); }
+                Ok(mut stream) => { let _ = serve(&mut stream, &mut requests, &token, &stream_active); }
                 Err(error) => {
                     log::error!("ECC bridge accept error: {error}");
                     break;
@@ -500,7 +522,7 @@ fn dispatch(line: &str, requests: &mut mpsc::Sender<NativeRequest>, token: &str)
         "bridge.health" => json!({"status":"ok", "pid":std::process::id(),
             "runtime":"zed", "scope":"native_prompt_smoke_only", "native_session_control":true, "promptEnabled":true}),
         "bridge.version" => json!({"protocolVersion":PROTOCOL,"zedVersion":env!("CARGO_PKG_VERSION")}),
-        "capabilities.list" => json!({"methods":METHODS,"nativeSessionControl":true,"workspaceControl":false,"workspaceInspection":true,"modelSelection":true,"promptEnabled":true,"promptScope":"fixed_smoke_task", "permissionResponse":"allow_once_smoke_paths_only","eventCapture":"native_subscription_cursor_read","eventDurable":false}),
+        "capabilities.list" => json!({"methods":METHODS,"nativeSessionControl":true,"workspaceControl":false,"workspaceInspection":true,"modelSelection":true,"promptEnabled":true,"promptScope":"fixed_smoke_task", "permissionResponse":"allow_once_smoke_paths_only","eventCapture":"native_subscription_cursor_read","eventPush":true,"eventDurable":false}),
         "workspace.inspect" => {
             let expected = match request.get("params").and_then(|p| p.get("expectedRoot")) {
                 None => None,
@@ -581,12 +603,65 @@ fn dispatch(line: &str, requests: &mut mpsc::Sender<NativeRequest>, token: &str)
     json!({"jsonrpc":"2.0","id":id,"result":result})
 }
 
-fn serve(stream: &mut UnixStream, requests: &mut mpsc::Sender<NativeRequest>, token: &str) -> io::Result<()> {
+// A single dedicated writer owns the subscription socket; command RPCs retain their own connection.
+struct StreamGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+impl Drop for StreamGuard {
+    fn drop(&mut self) { self.0.store(false, std::sync::atomic::Ordering::Release); }
+}
+fn subscribe_socket(stream: &mut UnixStream, request: &Value, requests: &mut mpsc::Sender<NativeRequest>, token: &str, active: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> io::Result<()> {
+    use std::sync::atomic::Ordering;
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
+    if request["jsonrpc"] != "2.0" || !(id.is_number() || id.is_string()) {
+        return writeln!(stream,"{}",error(Value::Null,-32600,"Expected a JSON-RPC request with an id"));
+    }
+    if request["params"]["token"].as_str() != Some(token) {
+        return writeln!(stream,"{}",error(id,-32003,"Session authorization required"));
+    }
+    let (Some(session), Some(after)) = (request["params"]["sessionId"].as_str(),request["params"]["after"].as_u64()) else {
+        return writeln!(stream,"{}",error(id,-32602,"sessionId and nonnegative cursor required"));
+    };
+    if session.is_empty() { return writeln!(stream,"{}",error(id,-32602,"sessionId required")); }
+    if active.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_err() {
+        return writeln!(stream,"{}",error(id,-32001,"Event subscriber already active"));
+    }
+    let guard = StreamGuard(active.clone());
+    let (sender, events) = sync_mpsc::sync_channel(4096);
+    let (reply, receive) = sync_mpsc::sync_channel(1);
+    if requests.try_send(NativeRequest::Subscribe(session.to_owned(),after,sender,reply)).is_err() {
+        return writeln!(stream,"{}",error(id,-32001,"Native application unavailable or busy"));
+    }
+    let result = match receive.recv_timeout(Duration::from_secs(15)) {
+        Ok(result) if result.get("failure").is_some() => return writeln!(stream,"{}",error(id,-32002,result["failure"].as_str().unwrap_or("Subscription rejected"))),
+        Ok(result) => result,
+        Err(_) => return writeln!(stream,"{}",error(id,-32001,"Native subscription timed out")),
+    };
+    let mut writer = stream.try_clone()?;
+    let session = session.to_owned();
+    std::thread::Builder::new().name("ecc-event-stream".into()).spawn(move || {
+        let _guard = guard;
+        if writeln!(writer,"{}",json!({"jsonrpc":"2.0","id":id,"result":result})).is_err() { return; }
+        loop {
+            let message = match events.recv_timeout(Duration::from_secs(1)) {
+                Ok(event) => json!({"jsonrpc":"2.0","method":"events.event","params":event}),
+                Err(sync_mpsc::RecvTimeoutError::Timeout) => json!({"jsonrpc":"2.0","method":"events.heartbeat","params":{"sessionId":session}}),
+                Err(sync_mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            if writeln!(writer,"{message}").is_err() { break; }
+        }
+    })?;
+    Ok(())
+}
+fn serve(stream: &mut UnixStream, requests: &mut mpsc::Sender<NativeRequest>, token: &str, active: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     let mut line = String::new();
     let count = BufReader::new(&mut *stream).take(MAX_REQUEST + 1).read_line(&mut line)?;
     if count == 0 { return Ok(()); }
+    if count as u64 <= MAX_REQUEST && line.ends_with('\n') {
+        if let Ok(request) = serde_json::from_str::<Value>(&line) {
+            if request["method"] == "events.subscribe" { return subscribe_socket(stream,&request,requests,token,active); }
+        }
+    }
     let response = if count as u64 > MAX_REQUEST || !line.ends_with('\n') {
         error(Value::Null, -32600, "Expected one newline-terminated request of at most 16 KiB")
     } else {
