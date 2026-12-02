@@ -17,7 +17,7 @@ use std::{
     sync::mpsc as sync_mpsc,
 };
 
-const PROTOCOL: &str = "0.6.1";
+const PROTOCOL: &str = "0.6.2";
 const FOLLOWUP: &str = "From our previous conversation, reply with only the exact sentence I asked you to put in the file, without quotes or markdown. Do not call any tools or modify any files.";
 const METHODS: &[&str] = &["bridge.health", "bridge.version", "capabilities.list", "workspace.inspect", "session.create", "session.inspect", "model.list", "model.select", "model.current", "session.prompt", "session.status", "session.cancel", "permission.respond", "events.read", "events.subscribe"];
 // Until general authorization and sandboxing are qualified, accept only this exact prompt.
@@ -28,6 +28,7 @@ type Reply = sync_mpsc::SyncSender<Value>;
 enum NativeRequest {
     Workspace(Reply),
     Archive(String, Reply),
+    UiAudit(String, String, bool, Reply),
     Restore(String, String, Reply),
     Create(String, Reply),
     Inspect(String, Reply),
@@ -192,6 +193,53 @@ pub(crate) fn start(data_dir: &Path, workspace_store: Entity<WorkspaceStore>, cx
         let mut turn: Option<(String, Rc<RefCell<Value>>)> = None;
         while let Some(request) = receiver.next().await {
             match request {
+            NativeRequest::UiAudit(id, root, open, reply) => {
+                if continuation || archive_id.as_deref() != Some(id.as_str()) || root != allowed_root {
+                    let _ = reply.send(json!({"failure":"UI audit session or workspace not authorized"}));
+                    continue;
+                }
+                let sid = acp::SessionId::new(std::sync::Arc::<str>::from(id.as_str()));
+                let (store, reload) = cx.update(|cx| {
+                    let store = ThreadStore::global(cx);
+                    store.update(cx, |store, cx| store.reload(cx));
+                    let reload = store.read(cx).reload_task();
+                    (store, reload)
+                });
+                reload.await;
+                let result = cx.update(|cx| {
+                    let projects = matching_projects(&workspace_store, &root, cx);
+                    if projects.len() != 1 { return json!({"failure":"Unique native workspace required"}); }
+                    let Some(meta) = store.read(cx).thread_from_session_id(&sid) else { return json!({"failure":"Native thread not found"}); };
+                    if meta.parent_session_id.is_some() || meta.folder_paths != PathList::new(&[Path::new(&root)]) {
+                        return json!({"failure":"Native thread workspace mismatch"});
+                    }
+                    let project_id = projects[0].entity_id();
+                    let Some(handle) = super::window_of_project(project_id, cx) else { return json!({"failure":"Native workspace window not found"}); };
+                    match handle.update(cx, |multi, window, cx| {
+                        let workspace = multi.workspace().clone();
+                        if workspace.read(cx).project().entity_id() != project_id { return json!({"failure":"Authorized workspace not active"}); }
+                        let Some(panel) = workspace.read(cx).panel::<agent_ui::AgentPanel>(cx) else { return json!({"failure":"Native agent panel not ready"}); };
+                        let already_active = panel.read(cx).active_agent_thread(cx).is_some_and(|t| t.read(cx).session_id() == &sid && !t.read(cx).entries().is_empty());
+                        if open {
+                            workspace.update(cx, |ws, cx| { ws.focus_panel::<agent_ui::AgentPanel>(window, cx); });
+                            window.activate_window();
+                            if !already_active {
+                                panel.update(cx, |panel, cx| panel.open_thread(sid.clone(), Some(PathList::new(&[Path::new(&root)])), None, window, cx));
+                            }
+                        }
+                        let active = panel.read(cx).active_agent_thread(cx);
+                        let active_id = active.as_ref().map(|t| t.read(cx).session_id().to_string());
+                        let entries = active.as_ref().map(|t| t.read(cx).entries().len()).unwrap_or(0);
+                        let status = active.as_ref().map(|t| format!("{:?}",t.read(cx).status()));
+                        let visible = agent_ui::AgentPanel::is_visible(&workspace, cx);
+                        json!({"source":"zed.agent_panel","sessionId":id,"workspaceRoot":root,"openRequested":open,"activeSessionId":active_id,"entryCount":entries,"nativeStatus":status,"panelVisible":visible})
+                    }) {
+                        Ok(result) => result,
+                        Err(_) => json!({"failure":"Native window update failed"}),
+                    }
+                });
+                let _ = reply.send(result);
+            }
             NativeRequest::Archive(id, reply) => {
                 if archive_id.as_deref() != Some(id.as_str()) {
                     let _ = reply.send(json!({"failure":"Archive session is not authorized"}));
@@ -641,10 +689,22 @@ fn dispatch(line: &str, requests: &mut mpsc::Sender<NativeRequest>, token: &str)
     if continuation && !matches!(request["method"].as_str().unwrap_or_default(), "bridge.health" | "bridge.version" | "capabilities.list" | "workspace.inspect" | "thread.archive" | "session.restore" | "session.inspect" | "session.prompt" | "session.status" | "session.cancel" | "model.current" | "model.list" | "events.read") {
         return error(id,-32002,"Scoped continuation runtime");
     }
-    if archive_mode && !continuation && !matches!(request["method"].as_str().unwrap_or_default(), "bridge.health" | "bridge.version" | "capabilities.list" | "workspace.inspect" | "thread.archive") {
+    if archive_mode && !continuation && !matches!(request["method"].as_str().unwrap_or_default(), "bridge.health" | "bridge.version" | "capabilities.list" | "workspace.inspect" | "thread.archive" | "thread.open_ui" | "thread.ui_status") {
         return error(id, -32002, "Read-only archive runtime");
     }
     let result = match request["method"].as_str().unwrap_or_default() {
+        "thread.open_ui" | "thread.ui_status" => {
+            if request["params"]["token"].as_str() != Some(token) { return error(id,-32003,"Session authorization required"); }
+            if !archive_mode || continuation { return error(id,-32002,"Scoped archive runtime required"); }
+            let (Some(sid),Some(root)) = (request["params"]["sessionId"].as_str(),request["params"]["expectedRoot"].as_str()) else { return error(id,-32602,"sessionId and expectedRoot required"); };
+            let (reply,receive) = sync_mpsc::sync_channel(1);
+            if requests.try_send(NativeRequest::UiAudit(sid.to_owned(),root.to_owned(),request["method"]=="thread.open_ui",reply)).is_err() { return error(id,-32001,"Native application unavailable or busy"); }
+            match receive.recv_timeout(Duration::from_secs(15)) {
+                Ok(result) if result.get("failure").is_some() => return error(id,-32002,result["failure"].as_str().unwrap_or("UI audit rejected")),
+                Ok(result) => result,
+                Err(_) => return error(id,-32001,"Native UI request timed out; inspect before retry"),
+            }
+        }
         "thread.archive" => {
             if request["params"]["token"].as_str() != Some(token) { return error(id,-32003,"Session authorization required"); }
             if !archive_mode { return error(id,-32002,"Archive mode is not enabled"); }
@@ -672,7 +732,7 @@ fn dispatch(line: &str, requests: &mut mpsc::Sender<NativeRequest>, token: &str)
             }
         }
         "bridge.health" if archive_mode => json!({"status":"ok","pid":std::process::id(),"runtime":"zed","scope":"read_only_archive","native_session_control":false,"promptEnabled":false}),
-        "capabilities.list" if archive_mode => json!({"methods":["bridge.health","bridge.version","capabilities.list","workspace.inspect","thread.archive"],"nativeSessionControl":false,"promptEnabled":false,"archiveRead":true}),
+        "capabilities.list" if archive_mode => json!({"methods":["bridge.health","bridge.version","capabilities.list","workspace.inspect","thread.archive","thread.open_ui","thread.ui_status"],"nativeSessionControl":false,"promptEnabled":false,"archiveRead":true,"nativeUiAudit":true}),
         "bridge.health" => json!({"status":"ok", "pid":std::process::id(),
             "runtime":"zed", "scope":"native_prompt_smoke_only", "native_session_control":true, "promptEnabled":true}),
         "bridge.version" => json!({"protocolVersion":PROTOCOL,"zedVersion":env!("CARGO_PKG_VERSION")}),
