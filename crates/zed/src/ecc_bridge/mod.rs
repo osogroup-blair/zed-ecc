@@ -17,7 +17,7 @@ use std::{
     sync::mpsc as sync_mpsc,
 };
 
-const PROTOCOL: &str = "0.6.2";
+const PROTOCOL: &str = "0.7.0";
 const FOLLOWUP: &str = "From our previous conversation, reply with only the exact sentence I asked you to put in the file, without quotes or markdown. Do not call any tools or modify any files.";
 const METHODS: &[&str] = &["bridge.health", "bridge.version", "capabilities.list", "workspace.inspect", "session.create", "session.inspect", "model.list", "model.select", "model.current", "session.prompt", "session.status", "session.cancel", "permission.respond", "events.read", "events.subscribe"];
 // Until general authorization and sandboxing are qualified, accept only this exact prompt.
@@ -154,6 +154,60 @@ fn smoke_permission_allowed(root: &str, call: &acp_thread::ToolCall) -> bool {
     }
 }
 
+// Planned mode is opt-in and only supports distinct, new text files in a disposable application directory.
+fn approved_plan() -> io::Result<Vec<Value>> {
+    let Some(raw) = std::env::var_os("ECC_BRIDGE_PLAN") else { return Ok(Vec::new()); };
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput,"Invalid scoped text-file plan");
+    let plan: Vec<Value> = serde_json::from_str(raw.to_str().ok_or_else(invalid)?).map_err(|_|invalid())?;
+    if !(2..=8).contains(&plan.len()) { return Err(invalid()); }
+    let mut ids = std::collections::HashSet::new();
+    let mut names = std::collections::HashSet::new();
+    for task in &plan {
+        let id = task["requestId"].as_str().ok_or_else(invalid)?;
+        let prompt = task["prompt"].as_str().ok_or_else(invalid)?;
+        let name = task["filename"].as_str().ok_or_else(invalid)?;
+        let content = task["content"].as_str().ok_or_else(invalid)?;
+        let stem = name.strip_suffix(".txt").ok_or_else(invalid)?;
+        if id.is_empty() || id.len()>128 || !ids.insert(id) || !names.insert(name)
+            || stem.is_empty() || stem.len()>64 || !stem.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b==b'-' || b==b'_')
+            || prompt.is_empty() || prompt.len()>4096 || content.is_empty() || content.len()>1024 {
+            return Err(invalid());
+        }
+    }
+    Ok(plan)
+}
+fn planned_file_matches(root: &Path, task: &Value) -> bool {
+    let app = root.join("application");
+    let target = app.join(task["filename"].as_str().unwrap_or_default());
+    fs::canonicalize(root).ok().as_deref()==Some(root)
+        && fs::canonicalize(&app).ok().as_ref()==Some(&app)
+        && fs::canonicalize(&target).ok().as_ref()==Some(&target)
+        && target.is_file() && fs::read(&target).ok().as_deref()==task["content"].as_str().map(str::as_bytes)
+}
+fn planned_permission_allowed(root: &str, task: &Value, call: &acp_thread::ToolCall) -> bool {
+    let root = Path::new(root);
+    let app = root.join("application");
+    let name = task["filename"].as_str().unwrap_or_default();
+    let target = app.join(name);
+    let Some(base) = root.file_name().and_then(|s|s.to_str()) else { return false; };
+    if base != "ecc-plan-smoke" || fs::canonicalize(root).ok().as_deref()!=Some(root)
+        || fs::canonicalize(&app).ok().as_ref()!=Some(&app) || !app.is_dir()
+        || call.sandbox_authorization_details.is_some() || call.sandbox_fallback_authorization_details.is_some()
+        || call.subagent_session_info.is_some() { return false; }
+    let Some(input) = call.raw_input.as_ref().and_then(Value::as_object) else { return false; };
+    let Some(path) = input.get("path").and_then(Value::as_str) else { return false; };
+    let tool = call.tool_name.as_ref().map(|n|n.to_string());
+    match tool.as_deref() {
+        Some("list_directory") => input.len()==1 && [base.to_owned(),format!("{base}/"),format!("{base}/application"),format!("{base}/application/")].iter().any(|p|p==path),
+        Some("write_file") => path==format!("{base}/application/{name}")
+            && input.keys().all(|k|k=="path" || k=="content")
+            && input.get("content").is_none_or(|v|v.as_str().is_some_and(|s|task["content"].as_str().unwrap_or_default().starts_with(s)))
+            && matches!(fs::symlink_metadata(&target),Err(e) if e.kind()==io::ErrorKind::NotFound)
+            && call.locations.iter().all(|l|l.path==target),
+        _ => false,
+    }
+}
+
 fn model_info(info: &acp_thread::AgentModelInfo) -> Value {
     json!({"id":info.id.to_string(), "name":info.name.to_string(), "disabled":info.disabled.is_some()})
 }
@@ -186,11 +240,16 @@ pub(crate) fn start(data_dir: &Path, workspace_store: Entity<WorkspaceStore>, cx
     }
     let archive_id = std::env::var("ECC_BRIDGE_ARCHIVE_SESSION").ok();
     let continuation = archive_id.is_some() && std::env::var_os("ECC_BRIDGE_CONTINUATION").is_some();
+    let plan = approved_plan()?;
+    if !plan.is_empty() && (archive_id.is_some() || Path::new(&allowed_root).file_name().and_then(|n|n.to_str())!=Some("ecc-plan-smoke")) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput,"Plan requires fresh disposable workspace and no archive mode"));
+    }
     let (mut requests, mut receiver) = mpsc::channel::<NativeRequest>(4);
     cx.spawn(async move |cx| {
         let mut session: Option<ManagedSession> = None;
         // One explicit qualification turn per process. Repeated IDs never submit again.
         let mut turn: Option<(String, Rc<RefCell<Value>>)> = None;
+        let mut submitted_count: usize = 0;
         while let Some(request) = receiver.next().await {
             match request {
             NativeRequest::UiAudit(id, root, open, reply) => {
@@ -241,7 +300,7 @@ pub(crate) fn start(data_dir: &Path, workspace_store: Entity<WorkspaceStore>, cx
                 let _ = reply.send(result);
             }
             NativeRequest::Archive(id, reply) => {
-                if archive_id.as_deref() != Some(id.as_str()) {
+                if archive_id.as_deref() != Some(id.as_str()) && (plan.is_empty() || !cx.update(|cx| authorized_session(&session,&workspace_store,&id,cx).is_some())) {
                     let _ = reply.send(json!({"failure":"Archive session is not authorized"}));
                     continue;
                 }
@@ -394,11 +453,23 @@ pub(crate) fn start(data_dir: &Path, workspace_store: Entity<WorkspaceStore>, cx
                 let _ = reply.send(result);
             }
             NativeRequest::Prompt(id, request_id, prompt, reply) => {
-                if prompt != (if continuation { FOLLOWUP } else { SMOKE_PROMPT }) || request_id.is_empty() || request_id.len() > 128 {
+                let planned = !plan.is_empty();
+                let task_index = plan.iter().position(|task|task["requestId"].as_str()==Some(request_id.as_str()) && task["prompt"].as_str()==Some(prompt.as_str()));
+                if (planned && task_index.is_none()) || (!planned && prompt != (if continuation { FOLLOWUP } else { SMOKE_PROMPT })) || request_id.is_empty() || request_id.len() > 128 {
                     let _ = reply.send(json!({"failure":"Only the exact disposable qualification prompt is enabled"}));
                     continue;
                 }
-                if let Some((previous_id, _)) = &turn {
+                if planned {
+                    let index = task_index.unwrap();
+                    let valid = cx.update(|cx| authorized_session(&session, &workspace_store, &id, cx).is_some());
+                    if !valid { let _ = reply.send(json!({"failure":"Managed session unavailable"})); continue; }
+                    if index < submitted_count {
+                        let _ = reply.send(json!({"accepted":true,"requestId":request_id,"duplicate":true})); continue;
+                    }
+                    if index != submitted_count || turn.as_ref().is_some_and(|(_,outcome)|outcome.borrow()["state"]!="ended") {
+                        let _ = reply.send(json!({"failure":"Plan task out of order or prior turn not completed"})); continue;
+                    }
+                } else if let Some((previous_id, _)) = &turn {
                     let valid = cx.update(|cx| authorized_session(&session, &workspace_store, &id, cx).is_some());
                     let result = if valid && previous_id == &request_id {
                         json!({"accepted":true,"requestId":request_id,"duplicate":true})
@@ -421,7 +492,12 @@ pub(crate) fn start(data_dir: &Path, workspace_store: Entity<WorkspaceStore>, cx
                     let Some(existing) = authorized_session(&session, &workspace_store, &id, cx) else {
                         return json!({"failure":"Managed session or workspace unavailable"});
                     };
-                    if continuation {
+                    if planned {
+                        if format!("{:?}",existing.thread.read(cx).status())!="Idle" || existing.thread.read(cx).is_waiting_for_confirmation() || existing.thread.read(cx).had_error() {
+                            return json!({"failure":"Expected idle healthy native thread"});
+                        }
+                        if submitted_count==0 && !existing.thread.read(cx).entries().is_empty() { return json!({"failure":"Expected empty native thread"}); }
+                    } else if continuation {
                         if archive_id.as_deref() != Some(id.as_str()) || existing.thread.read(cx).entries().is_empty() || format!("{:?}",existing.thread.read(cx).status()) != "Idle" {
                             return json!({"failure":"Expected idle restored native thread"});
                         }
@@ -433,7 +509,11 @@ pub(crate) fn start(data_dir: &Path, workspace_store: Entity<WorkspaceStore>, cx
                     if fs::canonicalize(&app).ok().as_ref() != Some(&app)
                         || !app.is_dir() { return json!({"failure":"Expected real application directory"}); }
                     let target = app.join("hello.txt");
-                    if continuation {
+                    if planned {
+                        if fs::canonicalize(root).ok().as_deref()!=Some(root) || !plan[..submitted_count].iter().all(|task|planned_file_matches(root,task)) { return json!({"failure":"Previously accepted file changed"}); }
+                        let target = app.join(plan[submitted_count]["filename"].as_str().unwrap_or_default());
+                        if !matches!(fs::symlink_metadata(&target),Err(e) if e.kind()==io::ErrorKind::NotFound) { return json!({"failure":"Planned target must be absent"}); }
+                    } else if continuation {
                         if fs::canonicalize(&target).ok().as_ref() != Some(&target) || fs::read(&target).ok().as_deref() != Some(b"Created by the native Zed agent.\n".as_slice()) { return json!({"failure":"Prior verified file changed"}); }
                     } else if fs::symlink_metadata(&target).is_ok() { return json!({"failure":"Expected absent hello.txt"}); }
                     existing.events.borrow_mut().request_id = Some(request_id.clone());
@@ -458,6 +538,7 @@ pub(crate) fn start(data_dir: &Path, workspace_store: Entity<WorkspaceStore>, cx
                 });
                 if result.get("accepted").and_then(Value::as_bool) == Some(true) {
                     turn = Some((request_id, outcome));
+                    if planned { submitted_count += 1; }
                 }
                 let _ = reply.send(result);
             }
@@ -534,7 +615,9 @@ pub(crate) fn start(data_dir: &Path, workspace_store: Entity<WorkspaceStore>, cx
                         let Some(call_id) = request.legacy_tool_call_id() else { return json!({"failure":"No native tool call"}); };
                         let Some((_, call)) = thread.tool_call(call_id) else { return json!({"failure":"Native tool call unavailable"}); };
                         if call.id.to_string() != tool_id || call.authorization_id() != Some(native_id)
-                            || call.status() != ToolCallStatus::WaitingForConfirmation || !smoke_permission_allowed(&existing.root, call) {
+                            || call.status() != ToolCallStatus::WaitingForConfirmation
+                            || !(if plan.is_empty() { smoke_permission_allowed(&existing.root,call) }
+                                else { submitted_count.checked_sub(1).and_then(|i|plan.get(i)).is_some_and(|task|planned_permission_allowed(&existing.root,task,call)) }) {
                             return json!({"failure":"Tool call identity or qualification policy rejected"});
                         }
                         let selected_id: acp::PermissionOptionId = option_id.as_str().into();
@@ -707,7 +790,7 @@ fn dispatch(line: &str, requests: &mut mpsc::Sender<NativeRequest>, token: &str)
         }
         "thread.archive" => {
             if request["params"]["token"].as_str() != Some(token) { return error(id,-32003,"Session authorization required"); }
-            if !archive_mode { return error(id,-32002,"Archive mode is not enabled"); }
+            if !archive_mode && std::env::var_os("ECC_BRIDGE_PLAN").is_none() { return error(id,-32002,"Archive mode is not enabled"); }
             let Some(sid) = request["params"]["sessionId"].as_str() else { return error(id,-32602,"sessionId required"); };
             let (reply, receive) = sync_mpsc::sync_channel(1);
             if requests.try_send(NativeRequest::Archive(sid.to_owned(), reply)).is_err() { return error(id,-32001,"Native application unavailable or busy"); }
@@ -733,6 +816,8 @@ fn dispatch(line: &str, requests: &mut mpsc::Sender<NativeRequest>, token: &str)
         }
         "bridge.health" if archive_mode => json!({"status":"ok","pid":std::process::id(),"runtime":"zed","scope":"read_only_archive","native_session_control":false,"promptEnabled":false}),
         "capabilities.list" if archive_mode => json!({"methods":["bridge.health","bridge.version","capabilities.list","workspace.inspect","thread.archive","thread.open_ui","thread.ui_status"],"nativeSessionControl":false,"promptEnabled":false,"archiveRead":true,"nativeUiAudit":true}),
+        "bridge.health" if std::env::var_os("ECC_BRIDGE_PLAN").is_some() => json!({"status":"ok","pid":std::process::id(),"runtime":"zed","scope":"approved_text_file_plan","native_session_control":true,"promptEnabled":true}),
+        "capabilities.list" if std::env::var_os("ECC_BRIDGE_PLAN").is_some() => json!({"methods":METHODS.iter().copied().chain(std::iter::once("thread.archive")).collect::<Vec<_>>(),"nativeSessionControl":true,"promptEnabled":true,"promptScope":"approved_text_file_plan","permissionResponse":"allow_once_current_task_only","eventPush":true,"eventDurable":false}),
         "bridge.health" => json!({"status":"ok", "pid":std::process::id(),
             "runtime":"zed", "scope":"native_prompt_smoke_only", "native_session_control":true, "promptEnabled":true}),
         "bridge.version" => json!({"protocolVersion":PROTOCOL,"zedVersion":env!("CARGO_PKG_VERSION")}),
