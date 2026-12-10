@@ -25,7 +25,7 @@ fn relative(p:&str)->bool {
             && part.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'|b'.'))
             && !["runtime","evidence","logs","node_modules","secrets","credentials","project"].contains(&lower.as_str())
             && !words.iter().any(|w|["secret","credential","token","password","privatekey","apikey"].contains(w))
-            && !words.windows(2).any(|w|w==["private","key"]||w==["api","key"])
+            && !words.windows(2).any(|w|(w[0]=="private"||w[0]=="api")&&w[1]=="key")
             && ![".pem",".key",".p12",".pfx",".sqlite",".sqlite3",".db"].iter().any(|s|lower.ends_with(*s))
     })
 }

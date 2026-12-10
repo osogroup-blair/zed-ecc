@@ -305,6 +305,7 @@ pub(crate) fn start(data_dir: &Path, workspace_store: Entity<WorkspaceStore>, cx
     let archive_id = std::env::var("ECC_BRIDGE_ARCHIVE_SESSION").ok();
     let continuation = archive_id.is_some() && std::env::var_os("ECC_BRIDGE_CONTINUATION").is_some();
     let binding = task_binding()?;
+    let socket_binding = binding.clone();
     let plan = approved_plan()?;
     if !plan.is_empty() && (archive_id.is_some() || Path::new(&allowed_root).file_name().and_then(|n|n.to_str())!=Some("ecc-plan-smoke")) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput,"Plan requires fresh disposable workspace and no archive mode"));
@@ -812,7 +813,7 @@ pub(crate) fn start(data_dir: &Path, workspace_store: Entity<WorkspaceStore>, cx
         let stream_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         for connection in listener.incoming() {
             match connection {
-                Ok(mut stream) => { let _ = serve(&mut stream, &mut requests, &token, &stream_active); }
+                Ok(mut stream) => { let _ = serve(&mut stream, &mut requests, &token, &stream_active, &socket_binding); }
                 Err(error) => {
                     log::error!("ECC bridge accept error: {error}");
                     break;
@@ -853,7 +854,7 @@ fn error(id: Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc":"2.0", "id":id, "error":{"code":code,"message":message}})
 }
 
-fn dispatch(line: &str, requests: &mut mpsc::Sender<NativeRequest>, token: &str) -> Value {
+fn dispatch(line: &str, requests: &mut mpsc::Sender<NativeRequest>, token: &str, binding: &Option<TaskBinding>) -> Value {
     let request: Value = match serde_json::from_str(line) {
         Ok(value) => value,
         Err(_) => return error(Value::Null, -32700, "Parse error"),
@@ -864,11 +865,7 @@ fn dispatch(line: &str, requests: &mut mpsc::Sender<NativeRequest>, token: &str)
         || !request.get("method").is_some_and(Value::is_string) {
         return error(Value::Null, -32600, "Expected a JSON-RPC request with an id");
     }
-    let binding = match task_binding() {
-        Ok(b) => b,
-        Err(_) => return error(id,-32002,"Invalid task binding"),
-    };
-    if let Some(b) = &binding {
+    if let Some(b) = binding {
         let method=request["method"].as_str().unwrap_or_default();
         if !task_params_match(&request["params"],b,token) { return error(id,-32003,"Task authorization required"); }
         let execution=b.execution.as_ref();
@@ -1024,7 +1021,7 @@ fn dispatch(line: &str, requests: &mut mpsc::Sender<NativeRequest>, token: &str)
         }
         _ => return error(id, -32601, "Method not found"),
     };
-    if let Some(b)=&binding {
+    if let Some(b)=binding {
         // Keep events.read in the existing exact event page shape; task identity was
         // verified on the request and the response is bound to the authenticated socket.
         if request["method"]!="events.read" { decorate_task(&mut result,b); }
@@ -1082,7 +1079,7 @@ fn subscribe_socket(stream: &mut UnixStream, request: &Value, requests: &mut mps
     })?;
     Ok(())
 }
-fn serve(stream: &mut UnixStream, requests: &mut mpsc::Sender<NativeRequest>, token: &str, active: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> io::Result<()> {
+fn serve(stream: &mut UnixStream, requests: &mut mpsc::Sender<NativeRequest>, token: &str, active: &std::sync::Arc<std::sync::atomic::AtomicBool>, binding: &Option<TaskBinding>) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     let mut line = String::new();
@@ -1096,7 +1093,7 @@ fn serve(stream: &mut UnixStream, requests: &mut mpsc::Sender<NativeRequest>, to
     let response = if count as u64 > MAX_REQUEST || !line.ends_with('\n') {
         error(Value::Null, -32600, "Expected one newline-terminated request of at most 16 KiB")
     } else {
-        dispatch(&line, requests, token)
+        dispatch(&line, requests, token, binding)
     };
     writeln!(stream, "{response}")?;
     Ok(())
