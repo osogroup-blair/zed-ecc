@@ -96,6 +96,7 @@ enum NativeRequest {
     Restore(String, String, Reply),
     Create(String, Reply),
     Inspect(String, Reply),
+    RuntimeInspect(String, Reply),
     Models(String, Reply),
     Select(String, String, Reply),
     Current(String, Reply),
@@ -526,6 +527,24 @@ pub(crate) fn start(data_dir: &Path, workspace_store: Entity<WorkspaceStore>, cx
                 });
                 let _ = reply.send(result);
             }
+            NativeRequest::RuntimeInspect(id, reply) => {
+                let result = cx.update(|cx| {
+                    let Some(e) = binding.as_ref().and_then(|b| b.execution.as_ref()).filter(|e| e.runtime_profile_required()) else {
+                        return json!({"failure":"Runtime profile capability unavailable"});
+                    };
+                    let Some(existing) = authorized_session(&session, &workspace_store, &id, cx) else {
+                        return json!({"failure":"Managed native session unavailable"});
+                    };
+                    let Some(thread) = existing.connection.thread(existing.thread.read(cx).session_id(), cx) else {
+                        return json!({"failure":"Native thread unavailable"});
+                    };
+                    match thread.update(cx, |thread,cx| thread.ecc_bind_task_profile(e.tools(),cx)) {
+                        Ok(tools) => json!({"source":"zed.native_agent","sessionId":id,"profile":"ecc-task","effectiveTools":tools,"profileBound":true,"writeConfirmationRequired":true,"modelId":"oso-router/oso/auto","stage":e.stage}),
+                        Err(_) => json!({"failure":"Effective native profile rejected"}),
+                    }
+                });
+                let _ = reply.send(result);
+            }
             NativeRequest::Prompt(id, request_id, prompt, reply) => {
                 let execution=binding.as_ref().and_then(|b|b.execution.as_ref());
                 let task_mode=binding.is_some();
@@ -587,6 +606,8 @@ pub(crate) fn start(data_dir: &Path, workspace_store: Entity<WorkspaceStore>, cx
                     }
                     let root = Path::new(&existing.root);
                     if task_mode {
+                        let Some(native)=existing.connection.thread(existing.thread.read(cx).session_id(),cx) else {return json!({"failure":"Native thread unavailable"});};
+                        if !native.read(cx).ecc_task_profile_bound() || execution.is_none_or(|e|native.read(cx).ecc_validate_task_profile(e.tools(),cx).is_err()) {return json!({"failure":"Native task runtime profile not verified"});}
                         if fs::canonicalize(root).ok().as_deref()!=Some(root) { return json!({"failure":"Task root changed"}); }
                     } else {
                     let app = root.join("application");
@@ -694,6 +715,10 @@ pub(crate) fn start(data_dir: &Path, workspace_store: Entity<WorkspaceStore>, cx
                     let Some(existing) = authorized_session(&session, &workspace_store, &id, cx) else { return json!({"failure":"Managed session or workspace unavailable"}); };
                     if !turn.as_ref().is_some_and(|(active_id, result)| active_id == &request_id && result.borrow()["state"] == "pending") {
                         return json!({"failure":"No matching active qualification turn"});
+                    }
+                    if let Some(e)=execution {
+                        let Some(native)=existing.connection.thread(existing.thread.read(cx).session_id(),cx) else {return json!({"failure":"Native thread unavailable"});};
+                        if !native.read(cx).ecc_task_profile_bound() || native.read(cx).ecc_validate_task_profile(e.tools(),cx).is_err(){return json!({"failure":"Native task runtime profile changed"});}
                     }
                     if execution.is_none() && option_id != "allow" { return json!({"failure":"Only one-time allow is enabled for this smoke task"}); }
                     existing.thread.update(cx, |thread, cx| {
@@ -871,7 +896,9 @@ fn dispatch(line: &str, requests: &mut mpsc::Sender<NativeRequest>, token: &str,
         let execution=b.execution.as_ref();
         let extra=match method{
             "task.policy.check"=>execution.is_some_and(|e|!e.enabled()),
-            "model.list"|"model.current"|"model.select"|"session.prompt"|"permission.respond"|"session.cancel"=>execution.is_some_and(|e|e.enabled()),
+            "task.runtime.inspect"=>execution.is_some_and(|e|e.runtime_profile_required()),
+            "model.list"|"model.current"|"model.select"=>execution.is_some_and(|e|e.runtime_profile_required()),
+            "session.prompt"|"permission.respond"|"session.cancel"=>execution.is_some_and(|e|e.enabled()),
             _=>false,
         };
         if !TASK_METHODS.contains(&method)&&!extra { return error(id,-32002,"Task method not enabled"); }
@@ -895,7 +922,7 @@ fn dispatch(line: &str, requests: &mut mpsc::Sender<NativeRequest>, token: &str,
         "bridge.health" if binding.is_some() => json!({"status":"ok","pid":std::process::id(),"runtime":"zed","scope":if binding.as_ref().unwrap().execution.is_some(){"task_execution_policy"}else{"task_session_bootstrap"},"native_session_control":true,"promptEnabled":false}),
         "capabilities.list" if binding.is_some() => {
             let mut methods=TASK_METHODS.to_vec();let e=binding.as_ref().unwrap().execution.as_ref();
-            if let Some(e)=e { if e.enabled(){methods.extend(["model.list","model.current","model.select","session.prompt","permission.respond","session.cancel"])}else{methods.push("task.policy.check")} }
+            if let Some(e)=e { if e.runtime_profile_required(){methods.extend(["model.list","model.current","model.select","task.runtime.inspect"]);} if e.enabled(){methods.extend(["session.prompt","permission.respond","session.cancel"])}else{methods.push("task.policy.check")} }
             json!({"methods":methods,"nativeSessionControl":true,"workspaceInspection":true,"promptEnabled":false,"permissionResponse":e.is_some_and(|e|e.enabled()),"eventPush":false,"eventDurable":false,"stage":e.map(|e|e.stage.as_str()).unwrap_or("bootstrap_only")})
         },
         "thread.open_ui" | "thread.ui_status" => {
@@ -970,7 +997,7 @@ fn dispatch(line: &str, requests: &mut mpsc::Sender<NativeRequest>, token: &str,
             }
             snapshot
         }
-        "session.create" | "session.inspect" | "model.list" | "model.select" | "model.current" | "session.prompt" | "session.status" | "session.cancel" | "permission.respond" | "events.read" => {
+        "session.create" | "session.inspect" | "task.runtime.inspect" | "model.list" | "model.select" | "model.current" | "session.prompt" | "session.status" | "session.cancel" | "permission.respond" | "events.read" => {
             if request.get("params").and_then(|p| p.get("token")).and_then(Value::as_str) != Some(token) {
                 return error(id, -32003, "Session authorization required");
             }
@@ -1003,6 +1030,7 @@ fn dispatch(line: &str, requests: &mut mpsc::Sender<NativeRequest>, token: &str,
                         "session.cancel" => NativeRequest::Cancel(value.to_owned(), reply),
                         "model.list" => NativeRequest::Models(value.to_owned(), reply),
                         "model.current" => NativeRequest::Current(value.to_owned(), reply),
+                        "task.runtime.inspect" => NativeRequest::RuntimeInspect(value.to_owned(), reply),
                         "model.select" => match request.get("params").and_then(|p| p.get("modelId")).and_then(Value::as_str) {
                             Some(model) if !model.is_empty() => NativeRequest::Select(value.to_owned(), model.to_owned(), reply),
                             _ => return error(id, -32602, "modelId required"),

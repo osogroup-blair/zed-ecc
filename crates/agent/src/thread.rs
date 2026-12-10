@@ -1299,6 +1299,8 @@ pub(crate) struct StreamingSaveKey {
 }
 
 pub struct Thread {
+    // Ephemeral ECC binding: never restored from an archive or inherited by a subagent.
+    ecc_task_tools: Option<Vec<String>>,
     id: acp_v2::SessionId,
     prompt_id: PromptId,
     updated_at: DateTime<Utc>,
@@ -1490,6 +1492,7 @@ impl Thread {
                     .shared()
             },
             context_server_registry,
+            ecc_task_tools: None,
             profile_id,
             profile_downgraded_for_restricted_workspace,
             project_context,
@@ -1864,6 +1867,7 @@ impl Thread {
             pending_compaction_telemetry: None,
             initial_project_snapshot: Task::ready(db_thread.initial_project_snapshot).shared(),
             context_server_registry,
+            ecc_task_tools: None,
             profile_id,
             profile_downgraded_for_restricted_workspace: false,
             project_context,
@@ -2358,6 +2362,7 @@ impl Thread {
     }
 
     pub fn set_profile(&mut self, profile_id: AgentProfileId, cx: &mut Context<Self>) {
+        if self.ecc_task_tools.is_some() && profile_id != self.profile_id { return; }
         // An explicit selection means any earlier automatic downgrade no longer
         // applies, even if the user re-selects the same profile.
         self.profile_downgraded_for_restricted_workspace = false;
@@ -3055,6 +3060,12 @@ impl Thread {
                     .clone()
                     .or_else(|| this.model().cloned())
                     .ok_or_else(|| anyhow!(NoModelConfiguredError))?;
+                if let Some(tools) = &this.ecc_task_tools {
+                    this.ecc_validate_task_profile(tools, cx)?;
+                    if model.provider_id().to_string() != "oso-router" || model.id().0.as_ref() != "oso/auto" {
+                        return Err(anyhow!("ECC task model substitution denied"));
+                    }
+                }
                 let provider = LanguageModelRegistry::read_global(cx).provider_for_model(&model);
                 this.refresh_turn_tools(cx);
                 let request = this.build_completion_request(intent, cx)?;
@@ -4407,6 +4418,54 @@ impl Thread {
         log::debug!("Completion request built successfully");
         Ok(request)
     }
+
+    /// Inspect the real effective native profile, not merely a launcher setting.
+    /// The host additionally owns OS mounts, relay admission and task authorization.
+    pub fn ecc_validate_task_profile(&self, expected: &[String], cx: &App) -> Result<Vec<String>> {
+        let settings = AgentSettings::get_global(cx);
+        let model = self.model().ok_or_else(|| anyhow!("ECC task model missing"))?;
+        let profile = settings.profiles.get(&self.profile_id).ok_or_else(|| anyhow!("ECC task profile missing"))?;
+        let mut requested = expected.to_vec();
+        requested.sort();
+        requested.dedup();
+        let mut configured = profile.tools.iter().filter(|(_, enabled)| **enabled).map(|(name, _)| name.to_string()).collect::<Vec<_>>();
+        configured.sort();
+        let actual = self.enabled_tools(cx).keys().map(|name| name.to_string()).collect::<Vec<_>>();
+        let sandbox = &settings.sandbox_permissions;
+        let permissions = &settings.tool_permissions;
+        let valid_tools = !requested.is_empty() && requested.len() == expected.len()
+            && requested.iter().all(|name| matches!(name.as_str(), "list_directory" | "read_file" | "write_file" | "edit_file"));
+        let valid_rules = permissions.tools.iter().all(|(name, rule)| {
+            if !rule.always_allow.is_empty() || !rule.invalid_patterns.is_empty() { return false; }
+            if matches!(name.as_ref(), "write_file" | "edit_file") && requested.iter().any(|v| v == name.as_ref()) {
+                matches!(rule.default, Some(ToolPermissionMode::Confirm))
+                    && rule.always_confirm.len() == 1 && rule.always_confirm[0].pattern == "(?s).*"
+                    && rule.always_confirm[0].regex.is_match("task/file\n")
+            } else {
+                !matches!(rule.default, Some(ToolPermissionMode::Allow))
+            }
+        }) && requested.iter().filter(|n| matches!(n.as_str(), "write_file" | "edit_file")).all(|n| permissions.tools.contains_key(n.as_str()));
+        if self.profile_id.as_str() != "ecc-task" || self.is_subagent() || !valid_tools
+            || configured != requested || actual != requested || profile.enable_all_context_servers || !profile.context_servers.is_empty()
+            || model.provider_id().to_string() != "oso-router" || model.id().0.as_ref() != "oso/auto"
+            || !matches!(permissions.default, ToolPermissionMode::Deny) || !valid_rules
+            || sandbox.allow_all_hosts || !sandbox.network_hosts.is_empty() || sandbox.allow_fs_write_all || sandbox.allow_unsandboxed || !sandbox.write_paths.is_empty()
+            || settings.auto_compact.enabled || settings.auto_generate_thread_titles {
+            return Err(anyhow!("ECC effective native task profile mismatch"));
+        }
+        Ok(actual)
+    }
+
+    pub fn ecc_bind_task_profile(&mut self, expected: &[String], cx: &App) -> Result<Vec<String>> {
+        if self.ecc_task_tools.as_ref().is_some_and(|v| v.as_slice() != expected) {
+            return Err(anyhow!("ECC task profile already bound"));
+        }
+        let actual = self.ecc_validate_task_profile(expected, cx)?;
+        self.ecc_task_tools = Some(expected.to_vec());
+        Ok(actual)
+    }
+
+    pub fn ecc_task_profile_bound(&self) -> bool { self.ecc_task_tools.is_some() }
 
     fn enabled_tools(&self, cx: &App) -> BTreeMap<SharedString, Arc<dyn AnyAgentTool>> {
         let Some(model) = self.model() else {

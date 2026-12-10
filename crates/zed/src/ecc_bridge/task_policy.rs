@@ -50,7 +50,7 @@ impl Execution {
     fn parse(v:&Value,task_hash:&str,instance:&str)->Option<Self>{
         let o=v.as_object()?;if o.len()!=10||v["taskHash"].as_str()!=Some(task_hash)||v["instanceId"].as_str()!=Some(instance){return None}
         let stage=v["stage"].as_str()?;let scope=v["scopeHash"].as_str()?;let req=v["requestId"].as_str()?;let prompt=v["prompt"].as_str()?;
-        if !matches!(stage,"policy_preflight"|"execution")||!digest(scope)||!identity(req)||prompt.trim().is_empty()||prompt.len()>4096||prompt.contains('\0'){return None}
+        if !matches!(stage,"policy_preflight"|"runtime_preflight"|"execution")||!digest(scope)||!identity(req)||prompt.trim().is_empty()||prompt.len()>4096||prompt.contains('\0'){return None}
         let reads=strings(&v["readPaths"],100,relative)?;let writes=strings(&v["writePaths"],100,relative)?;
         let protected=strings(&v["protectedPaths"],100,relative)?;let tools=strings(&v["tools"],4,|s|TOOLS.contains(&s))?;
         if reads.is_empty()||tools.is_empty()||!tools.iter().any(|s|s=="read_file")||
@@ -59,6 +59,8 @@ impl Execution {
         Some(Self{stage:stage.to_owned(),scope_hash:scope.to_owned(),request_id:req.to_owned(),prompt:prompt.to_owned(),reads,writes,protected,tools})
     }
     pub fn enabled(&self)->bool {self.stage=="execution"}
+    pub fn runtime_profile_required(&self)->bool {self.stage=="runtime_preflight"||self.enabled()}
+    pub fn tools(&self)->&[String] {&self.tools}
     pub fn prompt_matches(&self,request:&str,prompt:&str)->bool {self.enabled()&&request==self.request_id&&prompt==self.prompt}
     pub fn describe(&self)->Value {json!({"stage":self.stage,"scopeHash":self.scope_hash,"requestId":self.request_id,"tools":self.tools,"promptEnabled":self.enabled()})}
     // Native paths are rooted at the worktree basename, not arbitrary absolute paths.
