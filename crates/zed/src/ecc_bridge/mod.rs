@@ -24,8 +24,8 @@ const METHODS: &[&str] = &["bridge.health", "bridge.version", "capabilities.list
 const SMOKE_PROMPT: &str = "Use the native list_directory and write_file tools to create exactly ecc-runtime-smoke/application/hello.txt containing Created by the native Zed agent. followed by a newline. Do not modify any other file or use a terminal. When finished, report completion.";
 const MAX_REQUEST: u64 = 16 * 1024;
 
-// Additive bootstrap capability. This deliberately does not enable prompts,
-// permission responses, model selection, archive continuation, or tool execution.
+// Bootstrap remains read-only. An explicit immutable task descriptor selects
+// policy preflight or the separately governed execution capability.
 mod task_policy;
 const TASK_MODE: &str = "authorized_task_v1";
 const TASK_METHODS: &[&str] = &["bridge.health","bridge.version","capabilities.list","workspace.inspect","session.create","session.inspect","session.status","events.read"];
@@ -102,7 +102,7 @@ enum NativeRequest {
     Prompt(String, String, String, Reply),
     Status(String, Reply),
     Cancel(String, Reply),
-    Respond(String, String, String, String, String, Reply),
+    Respond(String, String, String, String, String, Option<Value>, Reply),
     Events(String, u64, Reply),
     Subscribe(String, u64, sync_mpsc::SyncSender<Value>, Reply),
 }
@@ -683,9 +683,9 @@ pub(crate) fn start(data_dir: &Path, workspace_store: Entity<WorkspaceStore>, cx
                 });
                 let _ = reply.send(result);
             }
-            NativeRequest::Respond(id, request_id, permission_id, tool_id, option_id, reply) => {
+            NativeRequest::Respond(id, request_id, permission_id, tool_id, option_id, expected_input, reply) => {
                 let execution=binding.as_ref().and_then(|b|b.execution.as_ref());
-                if binding.is_some() && (!execution.is_some_and(|e|e.enabled()&&e.request_id==request_id)||task_permissions.contains(&permission_id)) {
+                if binding.is_some() && (!execution.is_some_and(|e|e.enabled()&&e.request_id==request_id)||task_permissions.contains(&permission_id)||task_permissions.len()>=256||expected_input.is_none()) {
                     let _ = reply.send(json!({"failure":"Task permission not authorized or already attempted"}));
                     continue;
                 }
@@ -706,7 +706,7 @@ pub(crate) fn start(data_dir: &Path, workspace_store: Entity<WorkspaceStore>, cx
                         if call.id.to_string() != tool_id || call.authorization_id() != Some(native_id)
                             || call.status() != ToolCallStatus::WaitingForConfirmation
                             || !(if let Some(e)=execution {
-                                    if call.sandbox_authorization_details.is_some()||call.sandbox_fallback_authorization_details.is_some()||call.subagent_session_info.is_some(){false}
+                                    if call.sandbox_authorization_details.is_some()||call.sandbox_fallback_authorization_details.is_some()||call.subagent_session_info.is_some()||call.raw_input.as_ref()!=expected_input.as_ref(){false}
                                     else {
                                         call.tool_name.as_ref().zip(call.raw_input.as_ref()).and_then(|(name,input)|e.target(Path::new(&existing.root),&name.to_string(),input))
                                             .is_some_and(|target|call.locations.iter().all(|l|l.path==target))
@@ -994,7 +994,7 @@ fn dispatch(line: &str, requests: &mut mpsc::Sender<NativeRequest>, token: &str)
                         }
                         "permission.respond" => {
                             match (request["params"]["requestId"].as_str(), request["params"]["permissionRequestId"].as_str(), request["params"]["toolCallId"].as_str(), request["params"]["optionId"].as_str()) {
-                                (Some(turn), Some(permission), Some(tool), Some(option)) => NativeRequest::Respond(value.to_owned(), turn.to_owned(), permission.to_owned(), tool.to_owned(), option.to_owned(), reply),
+                                (Some(turn), Some(permission), Some(tool), Some(option)) => NativeRequest::Respond(value.to_owned(), turn.to_owned(), permission.to_owned(), tool.to_owned(), option.to_owned(), request["params"].get("expectedInput").cloned(), reply),
                                 _ => return error(id, -32602, "requestId, permissionRequestId, toolCallId and optionId required"),
                             }
                         }

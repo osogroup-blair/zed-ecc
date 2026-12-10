@@ -25,8 +25,8 @@ fn relative(p:&str)->bool {
             && part.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'|b'.'))
             && !["runtime","evidence","logs","node_modules","secrets","credentials","project"].contains(&lower.as_str())
             && !words.iter().any(|w|["secret","credential","token","password","privatekey","apikey"].contains(w))
-            && !words.windows(2).any(|w|matches!(w,["private","key"]|["api","key"]))
-            && ![".pem",".key",".p12",".pfx",".sqlite",".sqlite3",".db"].iter().any(|s|lower.ends_with(s))
+            && !words.windows(2).any(|w|w==["private","key"]||w==["api","key"])
+            && ![".pem",".key",".p12",".pfx",".sqlite",".sqlite3",".db"].iter().any(|s|lower.ends_with(*s))
     })
 }
 fn digest(s:&str)->bool {s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
