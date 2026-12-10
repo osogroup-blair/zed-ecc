@@ -97,6 +97,19 @@ impl Execution {
 mod tests{
     use super::*;
     fn value()->Value{json!({"stage":"policy_preflight","taskHash":"a".repeat(64),"instanceId":"instance","scopeHash":"b".repeat(64),"requestId":"request","prompt":"approved task","readPaths":["src","docs"],"writePaths":["src"],"protectedPaths":["docs"],"tools":["read_file","list_directory","write_file","edit_file"]})}
+    #[test]fn runtime_preflight_requires_profile_but_never_enables_prompt(){
+        let mut v=value();
+        let e=Execution::parse(&v,&"a".repeat(64),"instance").unwrap();
+        assert!(!e.runtime_profile_required());
+        v["stage"]=json!("runtime_preflight");
+        let e=Execution::parse(&v,&"a".repeat(64),"instance").unwrap();
+        assert!(e.runtime_profile_required());
+        assert!(!e.enabled());
+        assert!(!e.prompt_matches("request","approved task"));
+        assert_eq!(e.tools().len(),4);
+        v["stage"]=json!("execution");
+        assert!(Execution::parse(&v,&"a".repeat(64),"instance").unwrap().runtime_profile_required());
+    }
     #[test]fn strict_descriptor_and_scope(){
         let mut v=value();let e=Execution::parse(&v,&"a".repeat(64),"instance").unwrap();assert!(!e.enabled());assert!(!e.prompt_matches("request","approved task"));
         v["stage"]=json!("execution");let e=Execution::parse(&v,&"a".repeat(64),"instance").unwrap();assert!(e.prompt_matches("request","approved task"));assert!(!e.prompt_matches("wrong","approved task"));

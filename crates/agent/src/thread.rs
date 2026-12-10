@@ -4375,6 +4375,11 @@ impl Thread {
         let model = self
             .model()
             .ok_or_else(|| anyhow!(NoModelConfiguredError))?;
+        if let Some(expected) = &self.ecc_task_tools {
+            let effective = self.ecc_validate_task_profile(expected, cx)?;
+            let actual = self.running_turn.as_ref().map(|turn| turn.tools.keys().map(|name| name.to_string()).collect::<Vec<_>>()).unwrap_or_default();
+            if actual != effective { return Err(anyhow!("ECC task request tool inventory changed")); }
+        }
         let tools = if let Some(turn) = self.running_turn.as_ref() {
             build_request_tools(&turn.tools, cx)
         } else {
