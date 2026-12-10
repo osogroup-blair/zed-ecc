@@ -26,19 +26,25 @@ const MAX_REQUEST: u64 = 16 * 1024;
 
 // Additive bootstrap capability. This deliberately does not enable prompts,
 // permission responses, model selection, archive continuation, or tool execution.
+mod task_policy;
 const TASK_MODE: &str = "authorized_task_v1";
 const TASK_METHODS: &[&str] = &["bridge.health","bridge.version","capabilities.list","workspace.inspect","session.create","session.inspect","session.status","events.read"];
 #[derive(Clone)]
-struct TaskBinding { task_hash: String, instance_id: String }
+struct TaskBinding { task_hash: String, instance_id: String, execution: Option<task_policy::Execution> }
 fn task_binding() -> io::Result<Option<TaskBinding>> {
     let raw = std::env::var_os("ECC_BRIDGE_TASK_BINDING");
-    let Some(raw) = raw else { return Ok(None); };
+    let Some(raw) = raw else {
+        if std::env::var_os("ECC_BRIDGE_TASK_EXECUTION").is_some(){return Err(io::Error::new(io::ErrorKind::InvalidInput,"Task execution requires task binding"))}
+        return Ok(None);
+    };
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput,"Invalid ECC task binding or conflicting mode");
     if std::env::var_os("ECC_BRIDGE_PLAN").is_some() || std::env::var_os("ECC_BRIDGE_ARCHIVE_SESSION").is_some() || std::env::var_os("ECC_BRIDGE_CONTINUATION").is_some() { return Err(invalid()); }
     let raw = raw.to_str().ok_or_else(invalid)?;
     if raw.len() > 1024 { return Err(invalid()); }
     let v: Value = serde_json::from_str(raw).map_err(|_| invalid())?;
-    parse_task_binding(&v).map(Some).ok_or_else(invalid)
+    let mut b=parse_task_binding(&v).ok_or_else(invalid)?;
+    b.execution=task_policy::Execution::load(&b.task_hash,&b.instance_id)?;
+    Ok(Some(b))
 }
 fn parse_task_binding(v: &Value) -> Option<TaskBinding> {
     let obj = v.as_object()?;
@@ -47,7 +53,7 @@ fn parse_task_binding(v: &Value) -> Option<TaskBinding> {
     let i=obj.get("instanceId")?.as_str()?;
     if h.len()!=64 || !h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         || i.is_empty() || i.len()>128 || !i.bytes().all(|b| b.is_ascii_alphanumeric() || b==b'-' || b==b'_') { return None; }
-    Some(TaskBinding{task_hash:h.to_owned(),instance_id:i.to_owned()})
+    Some(TaskBinding{task_hash:h.to_owned(),instance_id:i.to_owned(),execution:None})
 }
 fn task_params_match(v: &Value, b: &TaskBinding, token: &str) -> bool {
     v["token"].as_str()==Some(token) && v["taskHash"].as_str()==Some(b.task_hash.as_str())
@@ -57,7 +63,8 @@ fn decorate_task(result: &mut Value, b: &TaskBinding) {
     result["taskMode"]=json!(TASK_MODE);
     result["taskHash"]=json!(b.task_hash);
     result["instanceId"]=json!(b.instance_id);
-    if result.get("promptEnabled").is_some() { result["promptEnabled"]=json!(false); }
+    if result.get("promptEnabled").is_some() { result["promptEnabled"]=json!(b.execution.as_ref().is_some_and(|e|e.enabled())); }
+    if let Some(e)=&b.execution { result["executionPolicy"]=e.describe(); }
 }
 #[cfg(test)]
 mod task_binding_tests {
@@ -309,6 +316,8 @@ pub(crate) fn start(data_dir: &Path, workspace_store: Entity<WorkspaceStore>, cx
         let mut turn: Option<(String, Rc<RefCell<Value>>)> = None;
         let mut submitted_count: usize = 0;
         let mut task_create_attempted = false;
+        let mut task_prompt_attempted = false;
+        let mut task_permissions = std::collections::HashSet::<String>::new();
         while let Some(request) = receiver.next().await {
             match request {
             NativeRequest::UiAudit(id, root, open, reply) => {
@@ -517,13 +526,15 @@ pub(crate) fn start(data_dir: &Path, workspace_store: Entity<WorkspaceStore>, cx
                 let _ = reply.send(result);
             }
             NativeRequest::Prompt(id, request_id, prompt, reply) => {
-                if binding.is_some() {
-                    let _ = reply.send(json!({"failure":"Task bootstrap does not authorize prompts"}));
+                let execution=binding.as_ref().and_then(|b|b.execution.as_ref());
+                let task_mode=binding.is_some();
+                if task_mode && (!execution.is_some_and(|e|e.prompt_matches(&request_id,&prompt))||task_prompt_attempted) {
+                    let _ = reply.send(json!({"failure":"Task prompt not authorized or already attempted"}));
                     continue;
                 }
                 let planned = !plan.is_empty();
                 let task_index = plan.iter().position(|task|task["requestId"].as_str()==Some(request_id.as_str()) && task["prompt"].as_str()==Some(prompt.as_str()));
-                if (planned && task_index.is_none()) || (!planned && prompt != (if continuation { FOLLOWUP } else { SMOKE_PROMPT })) || request_id.is_empty() || request_id.len() > 128 {
+                if (!task_mode && ((planned && task_index.is_none()) || (!planned && prompt != (if continuation { FOLLOWUP } else { SMOKE_PROMPT })))) || request_id.is_empty() || request_id.len() > 128 {
                     let _ = reply.send(json!({"failure":"Only the exact disposable qualification prompt is enabled"}));
                     continue;
                 }
@@ -545,6 +556,7 @@ pub(crate) fn start(data_dir: &Path, workspace_store: Entity<WorkspaceStore>, cx
                     let _ = reply.send(result);
                     continue;
                 }
+                if task_mode { task_prompt_attempted=true; }
                 let selected = cx.update(|cx| {
                     let existing = authorized_session(&session, &workspace_store, &id, cx)?;
                     let selector = existing.connection.model_selector(existing.thread.read(cx).session_id())?;
@@ -560,7 +572,7 @@ pub(crate) fn start(data_dir: &Path, workspace_store: Entity<WorkspaceStore>, cx
                     let Some(existing) = authorized_session(&session, &workspace_store, &id, cx) else {
                         return json!({"failure":"Managed session or workspace unavailable"});
                     };
-                    if planned {
+                    if task_mode || planned {
                         if format!("{:?}",existing.thread.read(cx).status())!="Idle" || existing.thread.read(cx).is_waiting_for_confirmation() || existing.thread.read(cx).had_error() {
                             return json!({"failure":"Expected idle healthy native thread"});
                         }
@@ -573,6 +585,9 @@ pub(crate) fn start(data_dir: &Path, workspace_store: Entity<WorkspaceStore>, cx
                         return json!({"failure":"Expected empty native thread"});
                     }
                     let root = Path::new(&existing.root);
+                    if task_mode {
+                        if fs::canonicalize(root).ok().as_deref()!=Some(root) { return json!({"failure":"Task root changed"}); }
+                    } else {
                     let app = root.join("application");
                     if fs::canonicalize(&app).ok().as_ref() != Some(&app)
                         || !app.is_dir() { return json!({"failure":"Expected real application directory"}); }
@@ -584,6 +599,7 @@ pub(crate) fn start(data_dir: &Path, workspace_store: Entity<WorkspaceStore>, cx
                     } else if continuation {
                         if fs::canonicalize(&target).ok().as_ref() != Some(&target) || fs::read(&target).ok().as_deref() != Some(b"Created by the native Zed agent.\n".as_slice()) { return json!({"failure":"Prior verified file changed"}); }
                     } else if fs::symlink_metadata(&target).is_ok() { return json!({"failure":"Expected absent hello.txt"}); }
+                    }
                     existing.events.borrow_mut().request_id = Some(request_id.clone());
                     let task = existing.connection.send_and_wait_for_completion(existing.thread.clone(), vec![prompt.into()], cx);
                     let outcome = outcome.clone();
@@ -668,8 +684,9 @@ pub(crate) fn start(data_dir: &Path, workspace_store: Entity<WorkspaceStore>, cx
                 let _ = reply.send(result);
             }
             NativeRequest::Respond(id, request_id, permission_id, tool_id, option_id, reply) => {
-                if binding.is_some() {
-                    let _ = reply.send(json!({"failure":"Task bootstrap does not authorize permissions"}));
+                let execution=binding.as_ref().and_then(|b|b.execution.as_ref());
+                if binding.is_some() && (!execution.is_some_and(|e|e.enabled()&&e.request_id==request_id)||task_permissions.contains(&permission_id)) {
+                    let _ = reply.send(json!({"failure":"Task permission not authorized or already attempted"}));
                     continue;
                 }
                 let result = cx.update(|cx| {
@@ -677,7 +694,7 @@ pub(crate) fn start(data_dir: &Path, workspace_store: Entity<WorkspaceStore>, cx
                     if !turn.as_ref().is_some_and(|(active_id, result)| active_id == &request_id && result.borrow()["state"] == "pending") {
                         return json!({"failure":"No matching active qualification turn"});
                     }
-                    if option_id != "allow" { return json!({"failure":"Only one-time allow is enabled for this smoke task"}); }
+                    if execution.is_none() && option_id != "allow" { return json!({"failure":"Only one-time allow is enabled for this smoke task"}); }
                     existing.thread.update(cx, |thread, cx| {
                         let Some(request) = thread.pending_permission_requests().find(|r| json!(r.id) == json!(permission_id)) else { return json!({"failure":"Permission request is stale or unknown"}); };
                         let native_id = request.id;
@@ -688,13 +705,20 @@ pub(crate) fn start(data_dir: &Path, workspace_store: Entity<WorkspaceStore>, cx
                         let Some((_, call)) = thread.tool_call(call_id) else { return json!({"failure":"Native tool call unavailable"}); };
                         if call.id.to_string() != tool_id || call.authorization_id() != Some(native_id)
                             || call.status() != ToolCallStatus::WaitingForConfirmation
-                            || !(if plan.is_empty() { smoke_permission_allowed(&existing.root,call) }
+                            || !(if let Some(e)=execution {
+                                    if call.sandbox_authorization_details.is_some()||call.sandbox_fallback_authorization_details.is_some()||call.subagent_session_info.is_some(){false}
+                                    else {
+                                        call.tool_name.as_ref().zip(call.raw_input.as_ref()).and_then(|(name,input)|e.target(Path::new(&existing.root),&name.to_string(),input))
+                                            .is_some_and(|target|call.locations.iter().all(|l|l.path==target))
+                                    }
+                                } else if plan.is_empty() { smoke_permission_allowed(&existing.root,call) }
                                 else { submitted_count.checked_sub(1).and_then(|i|plan.get(i)).is_some_and(|task|planned_permission_allowed(&existing.root,task,call)) }) {
                             return json!({"failure":"Tool call identity or qualification policy rejected"});
                         }
                         let selected_id: acp::PermissionOptionId = option_id.as_str().into();
                         let Some(option) = request.legacy_options().and_then(|options| options.option_for_id(&selected_id)) else { return json!({"failure":"One-time option not offered"}); };
                         if option.kind != acp::PermissionOptionKind::AllowOnce { return json!({"failure":"Option is not AllowOnce"}); }
+                        if execution.is_some(){task_permissions.insert(permission_id.clone());}
                         let outcome = SelectedPermissionOutcome::new(option.option_id.clone(), option.kind.clone());
                         thread.authorize_permission_request(native_id, outcome, cx);
                         if thread.permission_request(native_id).is_some() { return json!({"failure":"Native permission remains pending"}); }
@@ -745,6 +769,7 @@ pub(crate) fn start(data_dir: &Path, workspace_store: Entity<WorkspaceStore>, cx
                 let _ = reply.send(result);
             }
             NativeRequest::Select(id, model_id, reply) => {
+                if binding.is_some()&&model_id!="oso-router/oso/auto" {let _=reply.send(json!({"failure":"Only OSO Router model authorized"}));continue;}
                 let prepared = cx.update(|cx| {
                     let existing = authorized_session(&session, &workspace_store, &id, cx)?;
                     if turn.is_some() || !existing.thread.read(cx).entries().is_empty() { return None; }
@@ -846,7 +871,14 @@ fn dispatch(line: &str, requests: &mut mpsc::Sender<NativeRequest>, token: &str)
     if let Some(b) = &binding {
         let method=request["method"].as_str().unwrap_or_default();
         if !task_params_match(&request["params"],b,token) { return error(id,-32003,"Task authorization required"); }
-        if !TASK_METHODS.contains(&method) { return error(id,-32002,"Task bootstrap method not enabled"); }
+        let execution=b.execution.as_ref();
+        let extra=match method{
+            "task.policy.check"=>execution.is_some_and(|e|!e.enabled()),
+            "model.list"|"model.current"|"model.select"|"session.prompt"|"permission.respond"|"session.cancel"=>execution.is_some_and(|e|e.enabled()),
+            _=>false,
+        };
+        if !TASK_METHODS.contains(&method)&&!extra { return error(id,-32002,"Task method not enabled"); }
+        if method=="session.cancel"&&request["params"]["requestId"].as_str()!=execution.map(|e|e.request_id.as_str()){return error(id,-32003,"Task cancellation identity mismatch");}
     }
     let archive_mode = std::env::var_os("ECC_BRIDGE_ARCHIVE_SESSION").is_some();
     let continuation = archive_mode && std::env::var_os("ECC_BRIDGE_CONTINUATION").is_some();
@@ -857,8 +889,18 @@ fn dispatch(line: &str, requests: &mut mpsc::Sender<NativeRequest>, token: &str)
         return error(id, -32002, "Read-only archive runtime");
     }
     let mut result = match request["method"].as_str().unwrap_or_default() {
-        "bridge.health" if binding.is_some() => json!({"status":"ok","pid":std::process::id(),"runtime":"zed","scope":"task_session_bootstrap","native_session_control":true,"promptEnabled":false}),
-        "capabilities.list" if binding.is_some() => json!({"methods":TASK_METHODS,"nativeSessionControl":true,"workspaceInspection":true,"promptEnabled":false,"permissionResponse":false,"eventPush":false,"eventDurable":false,"stage":"bootstrap_only"}),
+        "task.policy.check" if binding.as_ref().and_then(|b|b.execution.as_ref()).is_some_and(|e|!e.enabled())=>{
+            let e=binding.as_ref().unwrap().execution.as_ref().unwrap();
+            let root=std::env::var("ECC_BRIDGE_ALLOWED_ROOT").unwrap_or_default();
+            let tool=request["params"]["tool"].as_str().unwrap_or_default();
+            json!({"allowedByPathPolicy":e.target(Path::new(&root),tool,&request["params"]["input"]).is_some(),"qualificationOnly":true,"permissionGranted":false})
+        },
+        "bridge.health" if binding.is_some() => json!({"status":"ok","pid":std::process::id(),"runtime":"zed","scope":if binding.as_ref().unwrap().execution.is_some(){"task_execution_policy"}else{"task_session_bootstrap"},"native_session_control":true,"promptEnabled":false}),
+        "capabilities.list" if binding.is_some() => {
+            let mut methods=TASK_METHODS.to_vec();let e=binding.as_ref().unwrap().execution.as_ref();
+            if let Some(e)=e { if e.enabled(){methods.extend(["model.list","model.current","model.select","session.prompt","permission.respond","session.cancel"])}else{methods.push("task.policy.check")} }
+            json!({"methods":methods,"nativeSessionControl":true,"workspaceInspection":true,"promptEnabled":false,"permissionResponse":e.is_some_and(|e|e.enabled()),"eventPush":false,"eventDurable":false,"stage":e.map(|e|e.stage.as_str()).unwrap_or("bootstrap_only")})
+        },
         "thread.open_ui" | "thread.ui_status" => {
             if request["params"]["token"].as_str() != Some(token) { return error(id,-32003,"Session authorization required"); }
             if !archive_mode || continuation { return error(id,-32002,"Scoped archive runtime required"); }
@@ -977,7 +1019,7 @@ fn dispatch(line: &str, requests: &mut mpsc::Sender<NativeRequest>, token: &str)
             match receive.recv_timeout(Duration::from_secs(15)) {
                 Ok(result) if result.get("failure").is_some() => return error(id, -32002, result["failure"].as_str().unwrap_or("Native request rejected")),
                 Ok(result) => result,
-                Err(_) => return error(id, -32001, "Native request timed out; inspect or retry idempotently"),
+                Err(_) => return error(id, -32001, "Native request timed out; inspect and reconcile, do not replay"),
             }
         }
         _ => return error(id, -32601, "Method not found"),
